@@ -41,7 +41,7 @@ from finetune.monitoring.metrics_logger import (
 )
 from finetune.monitoring.utils import set_logger
 from finetune.utils import TrainState, logged_closing, set_random_seed
-from finetune.wrapped_model import get_fsdp_model
+from finetune.wrapped_model import base_weight_fingerprint, get_fsdp_model
 from moshi.models import loaders
 
 logger = logging.getLogger("train")
@@ -92,8 +92,15 @@ def _train(args: TrainArgs, exit_stack: ExitStack):
 
     if args.full_finetuning:
         assert not args.lora.enable, "LoRA should not be enabled for full finetuning."
-    else:
-        assert args.lora.enable, "LoRA should be enabled for partial finetuning"
+    elif not args.lora.enable:
+        # FROZEN TRUNK. With neither full finetuning nor LoRA there has to be something
+        # else to train, and the auxiliary user-ASR head is the only such thing: every
+        # base weight stays exactly as the pretrained checkpoint had it.
+        assert args.user_asr.enable, (
+            "Neither `full_finetuning` nor `lora.enable` is set, so the only trainable "
+            "tensor would be the user-ASR head -- but `user_asr.enable` is false, which "
+            "leaves nothing to train."
+        )
 
     dist.barrier()
     run_dir.mkdir(exist_ok=True, parents=True)
@@ -170,6 +177,17 @@ def _train(args: TrainArgs, exit_stack: ExitStack):
     # 4.2 Load and shard model, prepare interleaver for audio/text tokens.
     model = get_fsdp_model(args, checkpoint_info)
 
+    # Evidence, not assertion: hash every non-head parameter now, and again at the end.
+    # If the trunk is really frozen the two digests are equal to the byte.
+    trunk_frozen = not args.full_finetuning and not args.lora.enable
+    fingerprint_before = None
+    if trunk_frozen:
+        fingerprint_before, n_base = base_weight_fingerprint(model)
+        main_logger_info(
+            f"frozen trunk: sha256 of {n_base:,} base parameters before training = "
+            f"{fingerprint_before}"
+        )
+
     spm = checkpoint_info.get_text_tokenizer()
 
     interleaver = Interleaver(
@@ -243,11 +261,14 @@ def _train(args: TrainArgs, exit_stack: ExitStack):
                 continue
             (head_params if "extra_heads." in name else trunk_params).append(param)
         assert head_params, "user_asr is enabled but no head parameter is trainable"
-        param_groups = [
-            {"params": trunk_params, "lr": args.optim.lr},
-            {"params": head_params, "lr": head_lr},
-        ]
-        max_lr = [args.optim.lr, head_lr]
+        # With a frozen trunk `trunk_params` is empty. An empty param group is legal but
+        # pointless, and it would put a second entry in `scheduler.get_last_lr()` that the
+        # logger then reports as a trunk learning rate that nothing is using.
+        param_groups = [{"params": head_params, "lr": head_lr}]
+        max_lr = [head_lr]
+        if trunk_params:
+            param_groups.insert(0, {"params": trunk_params, "lr": args.optim.lr})
+            max_lr.insert(0, args.optim.lr)
         main_logger_info(
             f"optimizer: {sum(p.numel() for p in trunk_params):,} trunk (LoRA) params at "
             f"lr {args.optim.lr:.1e}, {sum(p.numel() for p in head_params):,} head params "
@@ -468,6 +489,21 @@ def _train(args: TrainArgs, exit_stack: ExitStack):
                 save_only_lora=not args.full_finetuning and args.save_adapters,
                 dtype=param_dtype,
             )
+
+    if trunk_frozen:
+        fingerprint_after, _ = base_weight_fingerprint(model)
+        main_logger_info(
+            f"frozen trunk: sha256 of base parameters after training  = {fingerprint_after}"
+        )
+        assert fingerprint_after == fingerprint_before, (
+            "THE TRUNK MOVED. Every base parameter was supposed to be frozen but the "
+            f"digest changed: {fingerprint_before} -> {fingerprint_after}. Any result "
+            "from this run about leaving Moshi untouched is void."
+        )
+        main_logger_info(
+            "frozen trunk VERIFIED: base weights are bit-identical before and after "
+            f"{args.max_steps} steps."
+        )
 
     main_logger_info("done!")
 

@@ -1,0 +1,71 @@
+# Approach B with a FROZEN TRUNK: the auxiliary user-ASR head, and nothing else.
+#
+#   torchrun --nproc-per-node 1 -m train example/moshi_7B_user_asr_frozen.yaml
+#
+# This differs from `moshi_7B_user_asr.yaml` in one line -- `lora.enable` -- and that one
+# line is the whole experiment. With LoRA off and `full_finetuning` off, the only tensor
+# in the model with `requires_grad` is `extra_heads[0]`, a bias-free Linear(4096 -> 32000)
+# read off `transformer_out`. Every one of Moshi's own 7B weights is bit-identical before
+# and after training; `train.py` hashes them at both ends and refuses to finish otherwise.
+#
+# Why: the LoRA version of this run reached 0.692 agreement but left Moshi nearly mute on
+# out-of-domain (French) audio -- 50 non-padding text tokens before the fine-tune, 1 after.
+# The trunk adaptation, not the head, caused that. With the trunk frozen the head is
+# additive by construction: nothing it computes re-enters the model, and no weight it
+# shares with the model ever moves.
+
+data:
+  # NEVER pass a directory here. `DataDir.jsonl_files` does rglob("*jsonl") and
+  # `get_dataset_iterator` concatenates every match into one epoch, which trains on
+  # eval.jsonl and double-counts everything via _all_.jsonl. Explicit file paths only.
+  train_data: '/home/guest_wenda/duplex_asr_staged/everyday/train.jsonl'
+  eval_data: '/home/guest_wenda/duplex_asr_staged/everyday/eval.jsonl'
+  shuffle: true
+
+moshi_paths:
+  hf_repo_id: "kyutai/moshiko-pytorch-bf16"
+
+full_finetuning: false
+lora:
+  enable: false           # <-- THE EXPERIMENT. Trunk frozen; only the head trains.
+
+user_asr:
+  enable: true
+  delay_sec: 0.5          # matches stt-1b-en_fr's audio_delay_seconds
+  speaker_label: "SPEAKER_USER"
+  loss_weight: 1.0
+  padding_weight: 0.5     # same treatment Moshi's own text row gets
+  init_from_text_linear: true
+
+# Kept so the logged text/audio losses stay comparable with the LoRA run. They are no
+# longer regularisers: with every trunk weight frozen their gradient goes nowhere. What
+# they now measure is that the head changed nothing -- they must equal base Moshi's.
+first_codebook_weight_multiplier: 100.
+text_padding_weight: .5
+
+# optim -- matched to the LoRA run except where noted.
+duration_sec: 60
+batch_size: 16
+num_microbatches: 1       # global batch 16
+max_steps: 600
+# Off, deviating from the LoRA run. Gradient checkpointing trades recompute for stored
+# activations, and a frozen trunk stores none: autograd keeps nothing for an op whose
+# inputs do not require grad. Leaving it on would pay the recompute for no saving.
+gradient_checkpointing: false
+optim:
+  lr: 2e-6               # unused: no trunk parameter is in the optimizer at all.
+  head_lr: 2e-4          # matched to the LoRA run; see the LR probe in the report.
+  weight_decay: 0.1
+  pct_start: 0.05
+
+seed: 0
+log_freq: 1
+eval_freq: 50
+do_eval: true
+do_ckpt: true
+ckpt_freq: 100
+num_ckpt_keep: 8
+
+save_adapters: true
+
+run_dir: "/home/guest_wenda/runs/approach_b_frozen"

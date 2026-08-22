@@ -140,6 +140,28 @@ def init_user_asr_head(model: LMModel, args: TrainArgs, param_dtype: torch.dtype
     )
 
 
+def base_weight_fingerprint(model: torch.nn.Module) -> tuple[str, int]:
+    """A sha256 over every parameter that is NOT the auxiliary head.
+
+    A config that says `lora.enable: false` is a claim, not a guarantee: a stray
+    `requires_grad`, a weight-decay term reaching a frozen tensor, or an in-place cast in
+    the mixed-precision helpers would all modify the base model while the config kept
+    insisting the trunk was frozen. Hashing the bytes before and after training turns the
+    claim into evidence.
+    """
+    import hashlib
+
+    h = hashlib.sha256()
+    n = 0
+    for name, param in sorted(model.named_parameters(), key=lambda kv: kv[0]):
+        if name.startswith("extra_heads."):
+            continue
+        h.update(name.encode())
+        h.update(param.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
+        n += param.numel()
+    return h.hexdigest(), n
+
+
 def get_fsdp_model(
     args: TrainArgs, checkpointer_info: CheckpointInfo
 ) -> FullyShardedDataParallel | LMModel:
@@ -227,28 +249,41 @@ def get_fsdp_model(
 
     torch.distributed.barrier()
 
-    # only finetune LoRA parameters and freeze before wrapping
-    if args.lora.enable and not args.full_finetuning:
+    # Freeze everything that is not being trained, before wrapping.
+    #
+    # Three regimes, and the middle one is new:
+    #   full_finetuning         -> everything trains;
+    #   lora.enable             -> the LoRA factors (and the head, and optionally the
+    #                              embeddings) train, the rest is frozen;
+    #   neither, user_asr.enable -> FROZEN TRUNK: the auxiliary head is the only trainable
+    #                              tensor in the model. Not one base weight receives a
+    #                              gradient, so Moshi is untouched by construction rather
+    #                              than by measurement -- see `base_weight_fingerprint`.
+    if args.full_finetuning:
+        for param in model.parameters():
+            param.requires_grad = True
+    else:
         for name, param in model.named_parameters():
-            if "lora" in name:
+            if args.lora.enable and "lora" in name:
                 param.requires_grad = True
             elif args.user_asr.enable and name.startswith("extra_heads."):
                 # The auxiliary head is trained densely: it starts from no pretrained
                 # weight of its own, so a low-rank correction on top of a frozen random
                 # projection would be meaningless.
                 param.requires_grad = True
-            elif args.lora.ft_embed and "emb" in name:
+            elif args.lora.enable and args.lora.ft_embed and "emb" in name:
                 param.requires_grad = True
             else:
                 param.requires_grad = False
-    else:
-        for param in model.parameters():
-            param.requires_grad = True
+        assert any(p.requires_grad for p in model.parameters()), (
+            "nothing is trainable: enable lora, full_finetuning, or user_asr")
 
     if get_world_size() == 1:
         return model.cuda()
 
-    auto_wrap_policy = get_fsdp_policy(args.lora.enable)
+    # Any regime other than full finetuning has mixed requires_grad and therefore needs
+    # the extra per-trainability wrap groups, not just LoRA.
+    auto_wrap_policy = get_fsdp_policy(not args.full_finetuning)
 
     main_logger_info(f"Sharding model over {get_world_size()} GPUs ...")
 
