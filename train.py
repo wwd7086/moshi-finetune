@@ -26,7 +26,7 @@ from finetune.distributed import (
     set_device,
 )
 from finetune.eval import evaluate
-from finetune.loss import compute_loss_with_mask
+from finetune.loss import compute_loss_with_mask, compute_user_asr_loss
 from finetune.mixed_precision import (
     downcast_mixed_precision,
     prepare_mixed_precision,
@@ -133,7 +133,11 @@ def _train(args: TrainArgs, exit_stack: ExitStack):
         config_path=args.moshi_paths.config_path,
     )
 
-    lm_config = (
+    # A COPY. This dict is only the config written next to the checkpoint; `loaders._lm_kwargs`
+    # is a module-level global and `get_moshi_lm` falls back to it when a repo has no
+    # config.json, so mutating it in place edits the kwargs the model is built from --
+    # anything added here would be forwarded straight into StreamingTransformerLayer.
+    lm_config = dict(
         loaders._lm_kwargs
         if checkpoint_info.raw_config is None
         else checkpoint_info.raw_config
@@ -141,6 +145,22 @@ def _train(args: TrainArgs, exit_stack: ExitStack):
     lm_config["lora"] = args.lora.enable
     lm_config["lora_rank"] = args.lora.rank
     lm_config["lora_scaling"] = args.lora.scaling
+    if args.user_asr.enable:
+        # Recorded in the checkpoint's config.json so that inference can rebuild the same
+        # architecture straight from it:
+        #   python -m moshi.server --config-path <ckpt>/config.json \
+        #       --lora-weight <ckpt>/lora.safetensors --user-asr-head
+        lm_config["extra_heads_num_heads"] = 1
+        lm_config["extra_heads_dim"] = lm_config["text_card"]
+        # `stt_config` is popped out of the config by `CheckpointInfo.from_hf_repo` and
+        # never reaches `LMModel.__init__` (which forwards unknown kwargs straight into
+        # StreamingTransformer), so it is the right place for the head's metadata. It is
+        # also exactly where the server already looks for `audio_delay_seconds`.
+        lm_config["stt_config"] = {
+            "user_asr_head": True,
+            "audio_delay_seconds": args.user_asr.delay_sec,
+            "speaker_label": args.user_asr.speaker_label,
+        }
 
     mimi = checkpoint_info.get_mimi(device="cuda")
     mimi.eval()
@@ -160,8 +180,25 @@ def _train(args: TrainArgs, exit_stack: ExitStack):
         model.zero_token_id,
         keep_main_only=True,
     )
+    user_interleaver = None
+    if args.user_asr.enable:
+        # Approach B. Same tokenizer, same frame rate, same special tokens -- only the
+        # speaker kept differs, plus a NEGATIVE `audio_delay` which shifts the user text
+        # LATE by `delay_sec` so the head at frame t emits what was said at t - delay_sec
+        # and has that much right context to do it with.
+        user_interleaver = Interleaver(
+            spm,
+            mimi.frame_rate,
+            model.text_padding_token_id,
+            model.end_of_text_padding_id,
+            model.zero_token_id,
+            keep_main_only=True,
+            main_speaker_label=args.user_asr.speaker_label,
+            audio_delay=-args.user_asr.delay_sec,
+        )
     interleaved_tokenizer = InterleavedTokenizer(
-        mimi, interleaver, duration_sec=args.duration_sec
+        mimi, interleaver, duration_sec=args.duration_sec,
+        user_interleaver=user_interleaver,
     )
 
     # 5. Load data loaders
@@ -175,8 +212,12 @@ def _train(args: TrainArgs, exit_stack: ExitStack):
         is_eval=False,
     )
 
-    if args.do_eval:
-        eval_data_loader = build_data_loader(
+    def make_eval_data_loader():
+        # Rebuilt for every evaluation on purpose. `build_data_loader` is a generator over
+        # a FINITE dataset when `is_eval=True`, so a single instance is exhausted by the
+        # first `evaluate()` call and every later one would see zero batches and divide by
+        # zero when averaging.
+        return build_data_loader(
             instruct_tokenizer=interleaved_tokenizer,
             args=args.data,
             batch_size=args.batch_size,
@@ -194,8 +235,30 @@ def _train(args: TrainArgs, exit_stack: ExitStack):
     assert args.lora is not None, "`args.lora` should be set to a valid value."
 
     # 7. Load optimizer
+    head_lr = args.optim.head_lr
+    if args.user_asr.enable and head_lr is not None and head_lr != args.optim.lr:
+        trunk_params, head_params = [], []
+        for name, param in model.named_parameters():
+            if not param.requires_grad:
+                continue
+            (head_params if "extra_heads." in name else trunk_params).append(param)
+        assert head_params, "user_asr is enabled but no head parameter is trainable"
+        param_groups = [
+            {"params": trunk_params, "lr": args.optim.lr},
+            {"params": head_params, "lr": head_lr},
+        ]
+        max_lr = [args.optim.lr, head_lr]
+        main_logger_info(
+            f"optimizer: {sum(p.numel() for p in trunk_params):,} trunk (LoRA) params at "
+            f"lr {args.optim.lr:.1e}, {sum(p.numel() for p in head_params):,} head params "
+            f"at lr {head_lr:.1e}"
+        )
+    else:
+        param_groups = model.parameters()
+        max_lr = args.optim.lr
+
     optimizer = AdamW(
-        model.parameters(),
+        param_groups,
         lr=args.optim.lr,
         betas=(0.9, 0.95),
         eps=1e-08,
@@ -204,7 +267,7 @@ def _train(args: TrainArgs, exit_stack: ExitStack):
 
     scheduler = lr_scheduler.OneCycleLR(
         optimizer,
-        max_lr=args.optim.lr,
+        max_lr=max_lr,
         total_steps=args.max_steps,
         pct_start=args.optim.pct_start,
     )
@@ -238,8 +301,12 @@ def _train(args: TrainArgs, exit_stack: ExitStack):
         optimizer.zero_grad()
 
         loss = torch.tensor([0.0], device="cuda")
+        text_loss_acc = torch.tensor([0.0], device="cuda")
+        audio_loss_acc = torch.tensor([0.0], device="cuda")
+        user_loss_acc = torch.tensor([0.0], device="cuda")
         n_batch_tokens: int = 0
         n_real_tokens: int = 0
+        n_user_target_frames: int = 0
 
         for i in range(args.num_microbatches):
             batch = next(data_loader)
@@ -273,9 +340,34 @@ def _train(args: TrainArgs, exit_stack: ExitStack):
             )
 
             mb_loss = text_loss + audio_loss
+            user_loss = None
+            if args.user_asr.enable:
+                assert batch.user_text is not None, (
+                    "user_asr is enabled but the loader produced no user text row"
+                )
+                assert output.extra_heads_logits is not None, (
+                    "user_asr is enabled but the model has no extra head"
+                )
+                user_loss, user_target_mask = compute_user_asr_loss(
+                    output.extra_heads_logits[0],
+                    batch.user_text,
+                    output.extra_heads_mask,
+                    zero_token_id=model.zero_token_id,
+                    padding_ids={
+                        model.text_padding_token_id,
+                        model.end_of_text_padding_id,
+                    },
+                    padding_weight=args.user_asr.padding_weight,
+                )
+                mb_loss = mb_loss + args.user_asr.loss_weight * user_loss
+                n_user_target_frames += int(torch.sum(user_target_mask).item())
             mb_loss.backward()
 
             loss += mb_loss.detach()
+            text_loss_acc += text_loss.detach()
+            audio_loss_acc += audio_loss.detach()
+            if user_loss is not None:
+                user_loss_acc += user_loss.detach()
             n_batch_tokens += output.text_mask.numel() + output.mask.numel()
             n_real_tokens += (
                 torch.sum(output.text_mask).item() + torch.sum(output.mask).item()
@@ -288,6 +380,9 @@ def _train(args: TrainArgs, exit_stack: ExitStack):
 
         if args.num_microbatches > 1:
             loss /= args.num_microbatches
+            text_loss_acc /= args.num_microbatches
+            audio_loss_acc /= args.num_microbatches
+            user_loss_acc /= args.num_microbatches
             for p in model.parameters():
                 if p.requires_grad:
                     assert p.grad is not None
@@ -305,25 +400,33 @@ def _train(args: TrainArgs, exit_stack: ExitStack):
         # downcast params for forward & backward
         downcast_mixed_precision(model.parameters(), param_dtype=param_dtype)
 
-        last_lr = scheduler.get_last_lr()[0]
+        last_lrs = scheduler.get_last_lr()
+        last_lr = last_lrs[0]
         scheduler.step()
 
         # Host sync
         loss_item = loss.item()
         avg_loss = avg_aggregate(loss_item)
+        avg_text_loss = avg_aggregate(text_loss_acc.item())
+        avg_audio_loss = avg_aggregate(audio_loss_acc.item())
+        avg_user_loss = avg_aggregate(user_loss_acc.item())
 
         if args.do_eval and (
             (args.eval_freq > 0 and state.step % args.eval_freq == 0) or is_last_step
         ):
             # write perplexity to state
-            evaluate(model, eval_data_loader, state, args)
+            evaluate(model, make_eval_data_loader(), state, args)
 
             eval_logs = get_eval_logs(
                 state.step,
                 avg_loss,
                 state.this_eval_perplexity,
                 state.this_eval_loss,
+                state.this_text_loss,
+                state.this_audio_loss,
             )
+            if args.user_asr.enable and state.this_user_asr_loss is not None:
+                eval_logs["user_asr_eval_loss"] = state.this_user_asr_loss
 
             main_logger_info(eval_log_msg(eval_logs))
             eval_logger.log(eval_logs, step=state.step)
@@ -341,7 +444,21 @@ def _train(args: TrainArgs, exit_stack: ExitStack):
                 torch.cuda.memory_allocated(),
                 args,
             )
-            main_logger_info(train_log_msg(state, logs=train_logs, loss=avg_loss))
+            # The three components are reported separately: the text and audio terms are
+            # kept in the objective purely as regularisers on the trunk, and drift in
+            # either of them is the thing that would make approach B unshippable.
+            if len(last_lrs) > 1:
+                train_logs["head_lr"] = last_lrs[-1]
+            train_logs["text_loss"] = avg_text_loss
+            train_logs["audio_loss"] = avg_audio_loss
+            if args.user_asr.enable:
+                train_logs["user_asr_loss"] = avg_user_loss
+                train_logs["user_asr_target_frames"] = n_user_target_frames
+            main_logger_info(
+                train_log_msg(state, logs=train_logs, loss=avg_loss)
+                + f" - text: {avg_text_loss:.3f} - audio: {avg_audio_loss:.3f}"
+                + (f" - user_asr: {avg_user_loss:.3f}" if args.user_asr.enable else "")
+            )
             metrics_logger.log(train_logs, step=state.step)
 
         if args.do_ckpt and (

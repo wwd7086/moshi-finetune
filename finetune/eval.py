@@ -10,7 +10,7 @@ from finetune.args import TrainArgs
 
 from .data.data_loader import Batch
 from .distributed import get_rank, get_world_size
-from .loss import compute_loss_with_mask
+from .loss import compute_loss_with_mask, compute_user_asr_loss
 from .utils import TrainState
 
 logger = logging.getLogger("eval")
@@ -31,6 +31,7 @@ def evaluate(
 
     text_loss = torch.tensor(0.0).cuda()
     audio_loss = torch.tensor(0.0).cuda()
+    user_loss = torch.tensor(0.0).cuda()
     model.eval()
     for batch in eval_data_loader:
         num_samples += 1
@@ -63,6 +64,21 @@ def evaluate(
                 mode="audio",
                 first_codebook_weight_multiplier=args.first_codebook_weight_multiplier,
             )
+            if args.user_asr.enable:
+                assert batch.user_text is not None
+                assert output.extra_heads_logits is not None
+                mb_user_loss, _ = compute_user_asr_loss(
+                    output.extra_heads_logits[0],
+                    batch.user_text,
+                    output.extra_heads_mask,
+                    zero_token_id=model.zero_token_id,
+                    padding_ids={
+                        model.text_padding_token_id,
+                        model.end_of_text_padding_id,
+                    },
+                    padding_weight=args.user_asr.padding_weight,
+                )
+                user_loss += mb_user_loss
     eval_loss = text_loss + audio_loss
     all_num_samples = [torch.zeros_like(num_samples) for _ in range(get_world_size())]
 
@@ -75,14 +91,17 @@ def evaluate(
     dist.all_reduce(eval_loss, op=dist.ReduceOp.SUM)
     dist.all_reduce(text_loss, op=dist.ReduceOp.SUM)
     dist.all_reduce(audio_loss, op=dist.ReduceOp.SUM)
+    dist.all_reduce(user_loss, op=dist.ReduceOp.SUM)
     text_loss /= total_num_samples
     audio_loss /= total_num_samples
+    user_loss /= total_num_samples
     eval_loss /= total_num_samples
 
     state.this_eval_loss = eval_loss.item()
     state.this_eval_perplexity = (2**eval_loss).item()
     state.this_audio_loss = audio_loss.item()
     state.this_text_loss = text_loss.item()
+    state.this_user_asr_loss = user_loss.item()
 
     # train mode!
     model.train()

@@ -21,10 +21,40 @@ class LoraArgs(Serializable):
 
 
 @dataclass
+class UserAsrArgs(Serializable):
+    """Approach B: an auxiliary head on the trunk output predicting the USER's word-piece.
+
+    The head is `LMModel.extra_heads[0]`, a bias-free Linear(dim -> text_card) applied to
+    `transformer_out`. Nothing it produces is fed back into the model, so Moshi's own
+    generation path is bit-identical with and without it.
+    """
+
+    enable: bool = False
+    # Seconds the user text is shifted LATE relative to the user audio, i.e. the head at
+    # frame t emits the word-piece spoken at t - delay_sec. Matches `stt-1b-en_fr`'s
+    # `audio_delay_seconds = 0.5`, and is the value the staged-data alignment check used.
+    delay_sec: float = 0.5
+    speaker_label: str = "SPEAKER_USER"
+    # Weight of the loss on this head, relative to the (kept) text and audio losses.
+    loss_weight: float = 1.0
+    # Down-weighting of the padding / end-of-padding frames of the user text row, exactly
+    # as `text_padding_weight` does for Moshi's own text row.
+    padding_weight: float = 0.5
+    # Warm-start the head from the model's own `text_linear`, which already maps trunk
+    # states onto this very vocabulary. Random init also works but converges far slower.
+    init_from_text_linear: bool = True
+
+
+@dataclass
 class OptimArgs(Serializable):
     lr: float = 1e-4
     weight_decay: float = 0.1
     pct_start: float = 0.05
+    # Separate learning rate for the auxiliary user-ASR head. The head has to move a long
+    # way (it starts as a copy of `text_linear` and must learn to describe a different
+    # speaker) while the trunk must move as little as possible, because every bit of trunk
+    # drift shows up in Moshi's own speech and monologue. `None` means "same as lr".
+    head_lr: float | None = None
 
 
 @dataclass
@@ -74,6 +104,7 @@ class TrainArgs(Serializable):
     text_padding_weight: float = 0.5
 
     optim: OptimArgs = field(default_factory=OptimArgs)
+    user_asr: UserAsrArgs = field(default_factory=UserAsrArgs)
     seed: int = 0
     # Number of steps to accumulate gradients before doing an optimizer step.
     num_microbatches: int = 1

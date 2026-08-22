@@ -18,19 +18,27 @@ TokenizedAlignment = tuple[list[int], tuple[float, float], str]
 class Sample:
     codes: torch.Tensor
     condition_attributes: ConditionAttributes | None = None
+    # Approach B: the *user* text row for the very same window, [1, 1, T]. It is a
+    # training target only, it is never concatenated into `codes` and therefore never
+    # reaches the model as an input.
+    user_text: torch.Tensor | None = None
 
 
 @dataclass
 class Batch:
     codes: torch.Tensor
     condition_attributes: list[ConditionAttributes] | None = None
+    user_text: torch.Tensor | None = None
 
     @classmethod
     def collate(cls, batch: list[Sample]) -> "Batch":
         codes = torch.cat([b.codes for b in batch])
+        user_text = None
+        if batch[0].user_text is not None:
+            user_text = torch.cat([b.user_text for b in batch])
         if batch[0].condition_attributes is None:
-            return Batch(codes)
-        return Batch(codes, [b.condition_attributes for b in batch])
+            return Batch(codes, None, user_text)
+        return Batch(codes, [b.condition_attributes for b in batch], user_text)
 
 
 def tokenize(
@@ -245,11 +253,32 @@ def dicho(alignment, val, i=0, j=None):
 
 
 class InterleavedTokenizer:
-    def __init__(self, mimi, interleaver, duration_sec: float):
+    def __init__(self, mimi, interleaver, duration_sec: float, user_interleaver=None):
         self.mimi = mimi
         self.interleaver = interleaver
+        # Approach B: a second Interleaver over the identical window and the identical
+        # alignment list, configured with `main_speaker_label="SPEAKER_USER"`. One loader
+        # pass, one mimi.encode, two text rows -- so the two rows describe the same window
+        # by construction rather than by a re-derived window boundary.
+        self.user_interleaver = user_interleaver
         self.duration_sec = duration_sec
         self.num_audio_frames = math.ceil(duration_sec * mimi.frame_rate)
+
+    def _text_row(self, interleaver, alignments, real_duration_sec: float) -> torch.Tensor:
+        """One text row for the window, padded out to `num_audio_frames` with zero_padding.
+
+        `prepare_item` takes SECONDS. Passing a frame count here (as this file used to)
+        makes `build_token_stream` allocate `ceil(frames * frame_rate)` slots -- 12.5x too
+        many -- and the negative `F.pad` below then truncates them away. Besides the wasted
+        work that also mislabels the padded tail of a short file as `text_padding` (a real
+        loss target) instead of `zero_padding` (masked out).
+        """
+        text_tokens = interleaver.prepare_item(alignments, real_duration_sec)
+        return torch.nn.functional.pad(
+            text_tokens,
+            (0, self.num_audio_frames - text_tokens.shape[-1]),
+            value=interleaver.zero_padding,
+        )
 
     def __call__(self, wav: np.ndarray, start_sec: float, path: str) -> Sample:
         with torch.no_grad():
@@ -276,14 +305,14 @@ class InterleavedTokenizer:
                 for a in alignments[start_alignment:end_alignment]
             ]
 
-            text_tokens = self.interleaver.prepare_item(
-                alignments, this_num_audio_frames
-            )
-            text_tokens = torch.nn.functional.pad(
-                text_tokens,
-                (0, self.num_audio_frames - text_tokens.shape[-1]),
-                value=self.interleaver.zero_padding,
-            )
+            real_duration_sec = this_num_audio_frames / self.mimi.frame_rate
+            text_tokens = self._text_row(self.interleaver, alignments, real_duration_sec)
+
+            user_text = None
+            if self.user_interleaver is not None:
+                user_text = self._text_row(
+                    self.user_interleaver, alignments, real_duration_sec
+                )
 
             codes = torch.cat([text_tokens, audio_tokens], dim=1)
-            return Sample(codes, data.get("text_conditions", None))
+            return Sample(codes, data.get("text_conditions", None), user_text)

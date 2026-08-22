@@ -95,6 +95,51 @@ def initialize_lora_parameters(model: torch.nn.Module, param_dtype: torch.dtype)
                     raise ValueError("Only Lora layers should be randomly initialized.")
 
 
+def get_text_card(checkpointer_info: CheckpointInfo) -> int:
+    """Size of the model's text vocabulary, which is the width of the user-ASR head."""
+    from moshi.models import loaders
+
+    lm_config = checkpointer_info.lm_config or loaders._lm_kwargs
+    return int(lm_config["text_card"])
+
+
+def init_user_asr_head(model: LMModel, args: TrainArgs, param_dtype: torch.dtype) -> None:
+    """Materialise `extra_heads[0]`, which no base checkpoint provides.
+
+    The head is created on the meta device with the rest of the model and is absent from
+    the base state dict, so it must be given real storage here -- before
+    `initialize_lora_parameters`, which raises on any meta parameter that is not a LoRA
+    factor.
+
+    By default it is warm-started from `text_linear`. Both read the very same tensor (the
+    post-`out_norm` trunk output) and both write into the same 32k word-piece vocabulary,
+    so `text_linear` is a far better starting point than noise: the head begins by
+    decoding trunk states into plausible word pieces and only has to learn to describe the
+    user's channel instead of Moshi's own monologue.
+    """
+    assert len(model.extra_heads) == 1, model.extra_heads
+    head = model.extra_heads[0]
+    # `text_linear` has already been wrapped by LoRA at this point, in which case the
+    # pretrained weight lives in `frozen_W` (the LoRA factors are still zero anyway).
+    text_linear = model.text_linear
+    source = getattr(text_linear, "weight", None)
+    if source is None:
+        source = text_linear.frozen_W.weight
+    assert head.weight.shape == source.shape, (head.weight.shape, source.shape)
+    if args.user_asr.init_from_text_linear:
+        init = source.detach().clone().to(dtype=param_dtype)
+    else:
+        std = 1.0 / math.sqrt(head.in_features)
+        init = torch.empty(head.weight.shape, dtype=torch.float32)
+        torch.nn.init.trunc_normal_(init, mean=0.0, std=std, a=-3 * std, b=3 * std)
+        init = init.to(dtype=param_dtype)
+    head.weight = torch.nn.Parameter(init)
+    logger.info(
+        f"user-ASR head initialised ({tuple(head.weight.shape)}, "
+        f"{'from text_linear' if args.user_asr.init_from_text_linear else 'random'})"
+    )
+
+
 def get_fsdp_model(
     args: TrainArgs, checkpointer_info: CheckpointInfo
 ) -> FullyShardedDataParallel | LMModel:
@@ -118,16 +163,25 @@ def get_fsdp_model(
     elif args.param_dtype == "float32":
         param_dtype = torch.float32
 
+    lm_kwargs_overrides = {
+        "gradient_checkpointing": args.gradient_checkpointing,
+        "lora": args.lora.enable,
+        "lora_rank": args.lora.rank,
+        "lora_scaling": args.lora.scaling,
+    }
+    if args.user_asr.enable:
+        # Approach B: one auxiliary head over the text vocabulary. `extra_heads` already
+        # attaches to `transformer_out`, is already saved/loaded by the standard state
+        # dict, and is already exposed by `LMGen.step_with_extra_heads` and by the Rust
+        # core -- so no new plumbing is needed anywhere to deploy it.
+        lm_kwargs_overrides["extra_heads_num_heads"] = 1
+        lm_kwargs_overrides["extra_heads_dim"] = get_text_card(checkpointer_info)
+
     with torch.device("meta"):
         model = checkpointer_info.get_moshi(
             device="meta",
             dtype=param_dtype,
-            lm_kwargs_overrides={
-                "gradient_checkpointing": args.gradient_checkpointing,
-                "lora": args.lora.enable,
-                "lora_rank": args.lora.rank,
-                "lora_scaling": args.lora.scaling,
-            },
+            lm_kwargs_overrides=lm_kwargs_overrides,
             load_weight=False,
         )
 
@@ -143,6 +197,9 @@ def get_fsdp_model(
             model_state_dict[k] = v.to(param_dtype)
 
         model.load_state_dict(model_state_dict, strict=False, assign=True)
+
+        if args.user_asr.enable:
+            init_user_asr_head(model, args, param_dtype)
 
         if args.lora.enable and not args.full_finetuning:
             logger.info("Initializing lora layers ...")
@@ -174,6 +231,11 @@ def get_fsdp_model(
     if args.lora.enable and not args.full_finetuning:
         for name, param in model.named_parameters():
             if "lora" in name:
+                param.requires_grad = True
+            elif args.user_asr.enable and name.startswith("extra_heads."):
+                # The auxiliary head is trained densely: it starts from no pretrained
+                # weight of its own, so a low-rank correction on top of a frozen random
+                # projection would be meaningless.
                 param.requires_grad = True
             elif args.lora.ft_embed and "emb" in name:
                 param.requires_grad = True
