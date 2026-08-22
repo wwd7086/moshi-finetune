@@ -40,8 +40,9 @@ from finetune.monitoring.metrics_logger import (
     train_log_msg,
 )
 from finetune.monitoring.utils import set_logger
+from finetune.user_asr import second_stream_kwargs, user_asr_logits
 from finetune.utils import TrainState, logged_closing, set_random_seed
-from finetune.wrapped_model import get_fsdp_model
+from finetune.wrapped_model import get_fsdp_model, is_fast_second_stream_param
 from moshi.models import loaders
 
 logger = logging.getLogger("train")
@@ -145,19 +146,27 @@ def _train(args: TrainArgs, exit_stack: ExitStack):
     lm_config["lora"] = args.lora.enable
     lm_config["lora_rank"] = args.lora.rank
     lm_config["lora_scaling"] = args.lora.scaling
-    if args.user_asr.enable:
+    if args.user_asr.enable and args.user_asr.mode == "head":
         # Recorded in the checkpoint's config.json so that inference can rebuild the same
         # architecture straight from it:
         #   python -m moshi.server --config-path <ckpt>/config.json \
         #       --lora-weight <ckpt>/lora.safetensors --user-asr-head
         lm_config["extra_heads_num_heads"] = 1
         lm_config["extra_heads_dim"] = lm_config["text_card"]
+    if args.user_asr.enable and args.user_asr.mode == "second_stream":
+        # Same idea for approach C:
+        #   python -m moshi.server --config-path <ckpt>/config.json \
+        #       --lora-weight <ckpt>/lora.safetensors --user-asr-second-stream
+        lm_config["demux_second_text_stream"] = True
+        lm_config["predict_second_text_stream"] = True
+    if args.user_asr.enable:
         # `stt_config` is popped out of the config by `CheckpointInfo.from_hf_repo` and
         # never reaches `LMModel.__init__` (which forwards unknown kwargs straight into
-        # StreamingTransformer), so it is the right place for the head's metadata. It is
+        # StreamingTransformer), so it is the right place for the user-ASR metadata. It is
         # also exactly where the server already looks for `audio_delay_seconds`.
         lm_config["stt_config"] = {
-            "user_asr_head": True,
+            "user_asr_head": args.user_asr.mode == "head",
+            "user_asr_second_stream": args.user_asr.mode == "second_stream",
             "audio_delay_seconds": args.user_asr.delay_sec,
             "speaker_label": args.user_asr.speaker_label,
         }
@@ -182,10 +191,11 @@ def _train(args: TrainArgs, exit_stack: ExitStack):
     )
     user_interleaver = None
     if args.user_asr.enable:
-        # Approach B. Same tokenizer, same frame rate, same special tokens -- only the
-        # speaker kept differs, plus a NEGATIVE `audio_delay` which shifts the user text
-        # LATE by `delay_sec` so the head at frame t emits what was said at t - delay_sec
-        # and has that much right context to do it with.
+        # Same tokenizer, same frame rate, same special tokens -- only the speaker kept
+        # differs, plus a NEGATIVE `audio_delay` which shifts the user text LATE by
+        # `delay_sec` so that frame t emits what was said at t - delay_sec and has that much
+        # right context to do it with. Identical for approach B and approach C: C needs no
+        # new data, only the same row fed differently.
         user_interleaver = Interleaver(
             spm,
             mimi.frame_rate,
@@ -238,10 +248,21 @@ def _train(args: TrainArgs, exit_stack: ExitStack):
     head_lr = args.optim.head_lr
     if args.user_asr.enable and head_lr is not None and head_lr != args.optim.lr:
         trunk_params, head_params = [], []
+
+        def is_head(name: str) -> bool:
+            # Approach B: the read-out head. Approach C: the second stream's OUTPUT
+            # projection and the `out2` input projections -- the parameters that start from
+            # nothing. `out1` deliberately stays in the trunk group: it sits on the path the
+            # pretrained embedding already takes, and moving it fast would move Moshi's own
+            # text embedding with it.
+            if "extra_heads." in name:
+                return True
+            return is_fast_second_stream_param(name)
+
         for name, param in model.named_parameters():
             if not param.requires_grad:
                 continue
-            (head_params if "extra_heads." in name else trunk_params).append(param)
+            (head_params if is_head(name) else trunk_params).append(param)
         assert head_params, "user_asr is enabled but no head parameter is trainable"
         param_groups = [
             {"params": trunk_params, "lr": args.optim.lr},
@@ -249,7 +270,8 @@ def _train(args: TrainArgs, exit_stack: ExitStack):
         ]
         max_lr = [args.optim.lr, head_lr]
         main_logger_info(
-            f"optimizer: {sum(p.numel() for p in trunk_params):,} trunk (LoRA) params at "
+            f"optimizer: {sum(p.numel() for p in trunk_params):,} trunk params (LoRA, plus "
+            f"the identity-initialised `out1` in second_stream mode) at "
             f"lr {args.optim.lr:.1e}, {sum(p.numel() for p in head_params):,} head params "
             f"at lr {head_lr:.1e}"
         )
@@ -318,8 +340,11 @@ def _train(args: TrainArgs, exit_stack: ExitStack):
                     batch.condition_attributes
                 )
 
-            # forward / backward
-            output = model(codes=codes, condition_tensors=condition_tensors)
+            # forward / backward. In approach C the user text row is ALSO an input: it
+            # is muxed into the text row inside `forward` (on a copy, so `codes` below still
+            # holds the un-muxed targets) and the model is teacher-forced on it.
+            output = model(codes=codes, condition_tensors=condition_tensors,
+                           **second_stream_kwargs(args, batch))
             text_loss = compute_loss_with_mask(
                 output.text_logits,
                 codes[:, : model.audio_offset],
@@ -345,13 +370,11 @@ def _train(args: TrainArgs, exit_stack: ExitStack):
                 assert batch.user_text is not None, (
                     "user_asr is enabled but the loader produced no user text row"
                 )
-                assert output.extra_heads_logits is not None, (
-                    "user_asr is enabled but the model has no extra head"
-                )
+                user_logits, user_valid = user_asr_logits(args, output)
                 user_loss, user_target_mask = compute_user_asr_loss(
-                    output.extra_heads_logits[0],
+                    user_logits,
                     batch.user_text,
-                    output.extra_heads_mask,
+                    user_valid,
                     zero_token_id=model.zero_token_id,
                     padding_ids={
                         model.text_padding_token_id,

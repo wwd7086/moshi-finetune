@@ -140,6 +140,49 @@ def init_user_asr_head(model: LMModel, args: TrainArgs, param_dtype: torch.dtype
     )
 
 
+# The parameters approach C adds on top of a base checkpoint, split by how fast they are
+# allowed to move.
+#
+# `out1` and `out2` are the two projections a demuxing `ScaledEmbedding` applies to the
+# shared embedding table: `y = out1(emb(main)) + out2(emb(second))`.
+#
+#   * `out1` sits on the path the PRETRAINED table already takes. It is initialised to the
+#     identity and trained at the trunk (LoRA) rate, because every bit it moves moves
+#     Moshi's own text embedding with it.
+#   * `out2` is the only new input path. It is initialised to zero -- so the model at step 0
+#     is bit-for-bit the base checkpoint -- and trained at the head rate, because it starts
+#     from nothing and has to learn the whole second-stream injection.
+#   * `text_linear2` is the second stream's output projection, warm-started from
+#     `text_linear` and trained at the head rate, exactly as approach B's head was.
+SECOND_STREAM_FAST = ("text_linear2.", "text_emb.out2.", "depformer_text_emb.out2.")
+SECOND_STREAM_SLOW = ("text_emb.out1.", "depformer_text_emb.out1.")
+
+
+def is_second_stream_param(name: str) -> bool:
+    return name.startswith(SECOND_STREAM_FAST + SECOND_STREAM_SLOW)
+
+
+def is_fast_second_stream_param(name: str) -> bool:
+    return name.startswith(SECOND_STREAM_FAST)
+
+
+def init_second_text_stream(model: LMModel, args: TrainArgs, param_dtype: torch.dtype) -> None:
+    """Materialise approach C's parameters, none of which a base checkpoint provides.
+
+    Delegates to `LMModel.init_second_text_stream` so that training and inference grow the
+    stream through the identical code path; see that method for why each group starts where
+    it does.
+    """
+    names = model.init_second_text_stream(
+        from_text_linear=args.user_asr.init_from_text_linear, dtype=param_dtype)
+    n = sum(p.numel() for k, p in model.named_parameters() if k in names)
+    logger.info(
+        f"second text stream initialised: {n:,} parameters over {names} "
+        f"(text_linear2 {'from text_linear' if args.user_asr.init_from_text_linear else 'random'}, "
+        f"out1 identity, out2 zero -- the model is bit-identical to the base checkpoint "
+        f"until out2 moves)")
+
+
 def get_fsdp_model(
     args: TrainArgs, checkpointer_info: CheckpointInfo
 ) -> FullyShardedDataParallel | LMModel:
@@ -169,13 +212,18 @@ def get_fsdp_model(
         "lora_rank": args.lora.rank,
         "lora_scaling": args.lora.scaling,
     }
-    if args.user_asr.enable:
+    if args.user_asr.enable and args.user_asr.mode == "head":
         # Approach B: one auxiliary head over the text vocabulary. `extra_heads` already
         # attaches to `transformer_out`, is already saved/loaded by the standard state
         # dict, and is already exposed by `LMGen.step_with_extra_heads` and by the Rust
         # core -- so no new plumbing is needed anywhere to deploy it.
         lm_kwargs_overrides["extra_heads_num_heads"] = 1
         lm_kwargs_overrides["extra_heads_dim"] = get_text_card(checkpointer_info)
+    elif args.user_asr.enable and args.user_asr.mode == "second_stream":
+        # Approach C: a real second text stream, demuxed on the way in and predicted on the
+        # way out.
+        lm_kwargs_overrides["demux_second_text_stream"] = True
+        lm_kwargs_overrides["predict_second_text_stream"] = True
 
     with torch.device("meta"):
         model = checkpointer_info.get_moshi(
@@ -198,8 +246,10 @@ def get_fsdp_model(
 
         model.load_state_dict(model_state_dict, strict=False, assign=True)
 
-        if args.user_asr.enable:
+        if args.user_asr.enable and args.user_asr.mode == "head":
             init_user_asr_head(model, args, param_dtype)
+        elif args.user_asr.enable and args.user_asr.mode == "second_stream":
+            init_second_text_stream(model, args, param_dtype)
 
         if args.lora.enable and not args.full_finetuning:
             logger.info("Initializing lora layers ...")
@@ -232,10 +282,18 @@ def get_fsdp_model(
         for name, param in model.named_parameters():
             if "lora" in name:
                 param.requires_grad = True
-            elif args.user_asr.enable and name.startswith("extra_heads."):
+            elif (args.user_asr.enable and args.user_asr.mode == "head"
+                    and name.startswith("extra_heads.")):
                 # The auxiliary head is trained densely: it starts from no pretrained
                 # weight of its own, so a low-rank correction on top of a frozen random
                 # projection would be meaningless.
+                param.requires_grad = True
+            elif (args.user_asr.enable and args.user_asr.mode == "second_stream"
+                    and is_second_stream_param(name)):
+                # Same argument: these are fresh projections, trained densely. They are also
+                # what `save_only_lora` picks up -- it collects every module all of whose
+                # parameters require grad, so a second-stream weight left frozen here would
+                # silently not be saved.
                 param.requires_grad = True
             elif args.lora.ft_embed and "emb" in name:
                 param.requires_grad = True

@@ -22,14 +22,26 @@ class LoraArgs(Serializable):
 
 @dataclass
 class UserAsrArgs(Serializable):
-    """Approach B: an auxiliary head on the trunk output predicting the USER's word-piece.
+    """Training a transcript of the USER alongside Moshi's own inner monologue.
 
-    The head is `LMModel.extra_heads[0]`, a bias-free Linear(dim -> text_card) applied to
-    `transformer_out`. Nothing it produces is fed back into the model, so Moshi's own
-    generation path is bit-identical with and without it.
+    Two shapes, selected by `mode`:
+
+    "head" (approach B)
+        `LMModel.extra_heads[0]`, a bias-free Linear(dim -> text_card) applied to
+        `transformer_out`. Nothing it produces is fed back into the model, so Moshi's own
+        generation path is bit-identical with and without it -- and, for the same reason,
+        it has no idea what it emitted on the previous frame.
+
+    "second_stream" (approach C)
+        A real second text stream. The token is sampled from a dedicated `text_linear2`
+        projection, muxed together with Moshi's own text token into the single text row,
+        and read back apart by the demuxing `text_emb` at the next frame. That gives the
+        user side autoregressive context -- which is precisely what "head" lacks -- at the
+        cost of putting a possibly-wrong ASR token into Moshi's own input.
     """
 
     enable: bool = False
+    mode: str = "head"
     # Seconds the user text is shifted LATE relative to the user audio, i.e. the head at
     # frame t emits the word-piece spoken at t - delay_sec. Matches `stt-1b-en_fr`'s
     # `audio_delay_seconds = 0.5`, and is the value the staged-data alignment check used.
@@ -40,9 +52,13 @@ class UserAsrArgs(Serializable):
     # Down-weighting of the padding / end-of-padding frames of the user text row, exactly
     # as `text_padding_weight` does for Moshi's own text row.
     padding_weight: float = 0.5
-    # Warm-start the head from the model's own `text_linear`, which already maps trunk
-    # states onto this very vocabulary. Random init also works but converges far slower.
+    # Warm-start the head (or, in "second_stream" mode, `text_linear2`) from the model's
+    # own `text_linear`, which already maps trunk states onto this very vocabulary. Random
+    # init also works but converges far slower.
     init_from_text_linear: bool = True
+
+    def __post_init__(self):
+        assert self.mode in ("head", "second_stream"), self.mode
 
 
 @dataclass

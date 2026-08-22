@@ -1,0 +1,76 @@
+# Approach C: a true second text stream for user-side ASR.
+#
+#   torchrun --nproc-per-node 1 -m train example/moshi_7B_user_asr_second_stream.yaml
+#
+# Everything here is copied from `moshi_7B_user_asr.yaml` (approach B) unchanged except
+# `user_asr.mode` and `run_dir`, so that a C-vs-B comparison is a comparison of the two
+# mechanisms and not of two sets of hyper-parameters. The mechanism difference is:
+#
+#   B  extra_heads[0]: Linear(4096 -> 32000) read off `transformer_out`, feeding nothing
+#      back. It cannot know what it emitted on the previous frame.
+#   C  text_linear2: the same shape, same input tensor, same warm start -- but the token it
+#      produces is muxed into the text row and is an INPUT at the next frame, through a
+#      zero-initialised `text_emb.out2`.
+
+data:
+  # NEVER pass a directory here. `DataDir.jsonl_files` does rglob("*jsonl") and
+  # `get_dataset_iterator` concatenates every match into one epoch, which trains on
+  # eval.jsonl and double-counts everything via _all_.jsonl. Explicit file paths only.
+  #
+  # `pods` is deliberately excluded: it is two podcasters with no assistant role, so its
+  # left channel would teach Moshi to be a podcast host through the text and audio losses
+  # that are kept here as trunk regularisers.
+  train_data: '/home/guest_wenda/duplex_asr_staged/everyday/train.jsonl'
+  eval_data: '/home/guest_wenda/duplex_asr_staged/everyday/eval.jsonl'
+  shuffle: true
+
+moshi_paths:
+  hf_repo_id: "kyutai/moshiko-pytorch-bf16"
+
+full_finetuning: false
+lora:
+  enable: true
+  rank: 128
+  scaling: 2.
+  ft_embed: false
+
+user_asr:
+  enable: true
+  mode: "second_stream"   # <- the only substantive difference from approach B
+  delay_sec: 0.5          # matches stt-1b-en_fr's audio_delay_seconds
+  speaker_label: "SPEAKER_USER"
+  loss_weight: 1.0
+  padding_weight: 0.5     # same treatment Moshi's own text row gets
+  init_from_text_linear: true
+
+# Kept in the objective purely as regularisers on the trunk. They matter MORE here than in
+# approach B: C's second stream feeds back into the trunk, so these are the only thing
+# holding Moshi's own generation in place.
+first_codebook_weight_multiplier: 100.
+text_padding_weight: .5
+
+# optim
+# 92% of the everyday files are shorter than 60 s, so at this window length almost every
+# training item is one whole conversation from its start rather than a mid-dialogue slice.
+duration_sec: 60
+batch_size: 16
+num_microbatches: 1       # global batch 16
+max_steps: 600
+gradient_checkpointing: true
+optim:
+  lr: 2e-6               # LoRA on the trunk (and `out1`): tiny, the trunk must not drift
+  head_lr: 2e-4          # text_linear2 and the `out2` input projections
+  weight_decay: 0.1
+  pct_start: 0.05
+
+seed: 0
+log_freq: 1
+eval_freq: 50
+do_eval: true
+do_ckpt: true
+ckpt_freq: 100
+num_ckpt_keep: 4
+
+save_adapters: true
+
+run_dir: "/home/guest_wenda/runs/approach_c"

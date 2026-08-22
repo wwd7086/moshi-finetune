@@ -11,6 +11,7 @@ from finetune.args import TrainArgs
 from .data.data_loader import Batch
 from .distributed import get_rank, get_world_size
 from .loss import compute_loss_with_mask, compute_user_asr_loss
+from .user_asr import second_stream_kwargs, user_asr_logits
 from .utils import TrainState
 
 logger = logging.getLogger("eval")
@@ -45,7 +46,8 @@ def evaluate(
                     batch.condition_attributes
                 )
 
-            output = model(codes=codes, condition_tensors=condition_tensors)
+            output = model(codes=codes, condition_tensors=condition_tensors,
+                           **second_stream_kwargs(args, batch))
             text_loss += compute_loss_with_mask(
                 output.text_logits,
                 codes[:, : model.audio_offset],
@@ -66,11 +68,11 @@ def evaluate(
             )
             if args.user_asr.enable:
                 assert batch.user_text is not None
-                assert output.extra_heads_logits is not None
+                user_logits, user_valid = user_asr_logits(args, output)
                 mb_user_loss, _ = compute_user_asr_loss(
-                    output.extra_heads_logits[0],
+                    user_logits,
                     batch.user_text,
-                    output.extra_heads_mask,
+                    user_valid,
                     zero_token_id=model.zero_token_id,
                     padding_ids={
                         model.text_padding_token_id,
