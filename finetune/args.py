@@ -56,6 +56,13 @@ class UserAsrArgs(Serializable):
     # own `text_linear`, which already maps trunk states onto this very vocabulary. Random
     # init also works but converges far slower.
     init_from_text_linear: bool = True
+    # Distillation targets. When set, the user text row is read verbatim from
+    # `<row_dir>/<flac stem>.arow.npy` -- one int16 token per Mimi frame, as produced by
+    # `label_a.py` from `kyutai/stt-1b-en_fr` -- instead of being built by the
+    # `Interleaver` from Whisper word alignments. The teacher emits on exactly this frame
+    # grid with exactly this 0.5 s delay, so no timestamp is re-quantised, and the target
+    # becomes a sequence the student can reproduce frame for frame.
+    row_dir: str | None = None
 
     def __post_init__(self):
         assert self.mode in ("head", "second_stream"), self.mode

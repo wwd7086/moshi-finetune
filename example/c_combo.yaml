@@ -1,0 +1,93 @@
+# Approach C, iteration: the COMBINED arm -- approach A's frame-accurate targets AND
+# padding_weight 0.1. Deliberately TWO variables at once; see why below.
+#
+# This fills the empty cell of a 2x2 that the step-300 reads opened up. Against the
+# baseline's 148 deletions / 69 insertions at the same step:
+#
+#   c_adistill (A targets, padding_weight 0.5): sub 218 (BETTER than baseline's 241),
+#       del 223 (much worse). Better word CHOICE, under-commits.
+#   c_pw01 (Whisper targets, padding_weight 0.1): del 131 (BETTER than 148),
+#       ins 124 (nearly double). Commits readily, over-emits.
+#
+# Those are complementary failures, not two draws from the same one: A's frame-accurate
+# targets appear to fix *which word*, and the lowered padding weight fixes *whether to emit
+# at all*. Neither single run has both. If the two corrections compose, this arm should have
+# adistill's substitutions and pw01's deletions.
+#
+# It may equally well be WORSE than either, and that result is still worth having: it would
+# mean the two factors are addressing one underlying cause and double-counting it in the
+# objective -- exactly the failure already observed when a decode-time padding bias tuned on
+# the baseline was stacked on top of padding_weight 0.1.
+#
+# Decode this arm at pad-bias 0 AND 0.5 before ranking it against anything. The optimal bias
+# moves with the objective's silence prior, so a single fixed bias misranks arms whose
+# priors differ; the bias is a decode-time logit shift and costs nothing to sweep.
+#
+#   torchrun --nproc-per-node 1 -m train example/c_adistill.yaml
+#
+# `kyutai/stt-1b-en_fr` emits one text token per Mimi frame, on exactly the grid C predicts
+# on, with exactly the 0.5 s audio delay C's target row uses -- and it agrees with the
+# Whisper reference at 0.97.
+#
+# Its token IDS cannot be used directly: A's sentencepiece has 8000 pieces, Moshi's has
+# 32000, and 7736 of the first 8000 ids disagree. What transfers is the thing that made A
+# worth distilling anyway -- WORD BOUNDARIES ON MIMI'S FRAME GRID. A emits a word's pieces
+# on consecutive frames, so each run's first and last frame are exact timestamps, far
+# better than the Whisper-timestamped alignments the current targets are built from.
+# `arow_convert.py` turns those runs back into alignments in audio time and feeds them to
+# the very same `Interleaver` training uses, so the row keeps its familiar structure and
+# only the words and their timing change. It also removes the need for transcripts, so any
+# unlabelled two-channel audio becomes training data.
+#
+# Everything else is byte-identical to `moshi_7B_user_asr_second_stream.yaml`.
+
+data:
+  train_data: '/home/guest_wenda/duplex_asr_staged/everyday/train.jsonl'
+  eval_data: '/home/guest_wenda/duplex_asr_staged/everyday/eval.jsonl'
+  shuffle: true
+
+moshi_paths:
+  hf_repo_id: "kyutai/moshiko-pytorch-bf16"
+
+full_finetuning: false
+lora:
+  enable: true
+  rank: 128
+  scaling: 2.
+  ft_embed: false
+
+user_asr:
+  enable: true
+  mode: "second_stream"
+  delay_sec: 0.5
+  speaker_label: "SPEAKER_USER"
+  loss_weight: 1.0
+  padding_weight: 0.1
+  init_from_text_linear: true
+  row_dir: "/home/guest_wenda/arows/everyday_moshi"   # <- the only substantive difference
+
+first_codebook_weight_multiplier: 100.
+text_padding_weight: .5
+
+duration_sec: 60
+batch_size: 16
+num_microbatches: 1
+max_steps: 600
+gradient_checkpointing: true
+optim:
+  lr: 2e-6
+  head_lr: 2e-4
+  weight_decay: 0.1
+  pct_start: 0.05
+
+seed: 0
+log_freq: 1
+eval_freq: 50
+do_eval: true
+do_ckpt: true
+ckpt_freq: 100
+num_ckpt_keep: 4
+
+save_adapters: true
+
+run_dir: "/home/guest_wenda/runs/c_combo"

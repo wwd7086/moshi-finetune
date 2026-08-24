@@ -1,0 +1,78 @@
+# Approach C, iteration: the SAME recipe, trained on 7.3x more user speech.
+#
+#   torchrun --nproc-per-node 1 -m train example/c_more_half.yaml
+#
+# IDENTICAL to `c_more_prop.yaml` except for ONE number: `everyday`'s sampling weight goes
+# from its share of the hours (29.18) to 135.63, the sum of the three new corpora's, so
+# exactly half of all training items come from the domain the eval set is drawn from. The
+# pair answers the question whoever scales this next has to answer -- when you pour in
+# 143 h of out-of-domain conversation, do you need to keep the target domain up-weighted,
+# or does proportional sampling transfer?
+#
+# `everyday` (29.2 h of audio, ~9 h of user speech) plus the three newly staged corpora
+# (143.2 h of audio, 65.6 h of user speech pooled). The eval set is unchanged `everyday`.
+#
+# `user_asr_only_prefixes` is the one thing that is NOT a plain scale-up, and it is carried
+# over from a decision this project already made rather than invented here: the original
+# approach-C config excludes `pods` because "it is two podcasters with no assistant role, so
+# its left channel would teach Moshi to be a podcast host through the text and audio losses
+# that are kept here as trunk regularisers". seamless, ami and maptask are all two humans
+# talking, so the same argument applies to all three. Their audio and text still reach the
+# model as INPUT -- the conversation is the context the second stream needs -- but they do
+# not train Moshi's own text and audio rows. Their right channel, which is the whole point,
+# trains the user-ASR loss exactly as `everyday` does.
+#
+# LICENCE NOTE: seamless is CC-BY-NC-4.0, i.e. NON-COMMERCIAL. ami and maptask are CC BY
+# 4.0. Fine for research iterations; anyone productionising this must drop seamless or
+# clear the licence.
+
+data:
+  train_data: '/home/guest_wenda/duplex_asr_staged/everyday/train.jsonl:135.63,/home/guest_wenda/duplex_asr_more2/seamless/train.jsonl:91.42,/home/guest_wenda/duplex_asr_more2/ami/train.jsonl:30.41,/home/guest_wenda/duplex_asr_more2/maptask/train.jsonl:13.80'
+  eval_data: '/home/guest_wenda/duplex_asr_staged/everyday/eval.jsonl'
+  user_asr_only_prefixes: '/home/guest_wenda/duplex_asr_more2/'
+  shuffle: true
+
+moshi_paths:
+  hf_repo_id: "kyutai/moshiko-pytorch-bf16"
+
+full_finetuning: false
+lora:
+  enable: true
+  rank: 128
+  scaling: 2.
+  ft_embed: false
+
+user_asr:
+  enable: true
+  mode: "second_stream"
+  delay_sec: 0.5
+  speaker_label: "SPEAKER_USER"
+  loss_weight: 1.0
+  padding_weight: 0.5
+  init_from_text_linear: true
+
+first_codebook_weight_multiplier: 100.
+text_padding_weight: .5
+
+duration_sec: 60
+batch_size: 16
+num_microbatches: 1
+max_steps: 600
+gradient_checkpointing: true
+optim:
+  lr: 2e-6
+  head_lr: 2e-4
+  weight_decay: 0.1
+  pct_start: 0.05
+
+seed: 0
+log_freq: 1
+eval_freq: 50
+do_eval: true
+do_ckpt: true
+ckpt_freq: 100
+num_ckpt_keep: 4
+
+save_adapters: true
+
+run_dir: "/home/guest_wenda/runs/c_more_half"

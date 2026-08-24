@@ -1,0 +1,115 @@
+# Approach C at full corpus scale. PREPARED, NOT LAUNCHED.
+#
+#   torchrun --nproc-per-node 1 --master_port 29541 -m train example/c_scaled.yaml
+#
+# 514 h of staged audio across nine subsets, ~158 h of it user-side speech, against the
+# 29.2 h / 7.9 h that every experiment in the iteration loop was trained on. That is 18x the
+# audio and 20x the user speech.
+#
+# WHAT CARRIES OVER FROM THE LOOP, AND WHY EACH IS UNCHANGED
+#
+#   padding_weight 0.5   Both alternatives were tested and both lost. 0.1 tied on the mean
+#                        (0.8338 vs 0.8350 over three decode seeds) and was FOUR TIMES more
+#                        seed-sensitive (sd 0.0101 vs 0.0024). Keep 0.5 and get the same
+#                        correction at decode time for free, where it costs nothing and can
+#                        be retuned without retraining.
+#   Whisper-built rows   Approach A's frame-accurate targets lost by 0.030 at full length,
+#                        as their pre-flight ceiling predicted (0.9767 vs 0.9795).
+#   lr 2e-6 / 2e-4       NEVER TESTED. Inherited from approach B. This is the single most
+#                        under-examined knob in the config and the first thing to sweep once
+#                        a scaled baseline exists -- see the notes at the bottom.
+#   LoRA rank 128        Also untested. At 18x the data, capacity is likelier to bind than
+#                        it was at 30 h; rank 256 is the natural second sweep.
+#
+# STEPS. 600 steps at batch 16 x 60 s sees 160 h, which was 5.5 epochs of `everyday` and
+# would be 0.31 epochs here. Agreement was still climbing at step 600 on the small corpus
+# (+0.0072 over the last 100 steps while the loss moved 0.0035), so 600 was already short
+# there and is far too short here. 3000 steps sees ~800 h, about 1.6 epochs of this corpus,
+# and costs ~16 h at the observed 19 s/step. SELECT THE CHECKPOINT BY DECODED AGREEMENT,
+# NOT BY LOSS -- see the warning at the bottom, this is not a stylistic preference.
+#
+# MIXTURE. This is the one number in this file with no experimental backing: the run that
+# would have measured it was cut to make room for the combined-objective arm. `everyday` is
+# 5.7% of the corpus by hours but is the ONLY subset with a genuine assistant on the main
+# channel, and it is the domain the existing eval is drawn from. Weighted at 100 it is ~20%
+# of sampled items -- a deliberate middle between proportional (5.7%, which starves Moshi's
+# own text and audio regularisers) and half (which would waste most of the new speech).
+# Treat 20% as a guess with a stated rationale, not a finding. It is cheap to check: train
+# 600 steps at 5.7% and at 20% and decode both.
+#
+# MOSHI-SIDE LOSSES. Only `everyday` trains Moshi's own text and audio rows. Every other
+# subset is two humans talking -- podcasters, meeting participants, map-task partners, call
+# recordings -- and training Moshi's own generation on them teaches it to be one of those
+# people. That is the same argument that excluded `pods` from the original approach-C
+# config, and `user_asr_only_prefixes` is what lets those subsets contribute their user
+# channel without contributing their main channel. Note the consequence: Moshi's own
+# generation is now regularised by ~20% of items rather than 100%, which is the main
+# regression risk in this file and the reason the out-of-domain probe is mandatory before
+# shipping anything trained with it.
+#
+# LICENCE. seamless is CC-BY-NC-4.0, i.e. NON-COMMERCIAL. Check apptek's terms before any
+# commercial use. ami and maptask are CC BY 4.0.
+
+data:
+  train_data: "/home/guest_wenda/duplex_asr_staged/everyday/train.jsonl:150,/home/guest_wenda/duplex_asr_staged/pods/train.jsonl:15.0,/home/guest_wenda/duplex_asr_more/dailytalk/train.jsonl:45.3,/home/guest_wenda/duplex_asr_more/harper_valley/train.jsonl:47.7,/home/guest_wenda/duplex_asr_more2/ami/train.jsonl:152.7,/home/guest_wenda/duplex_asr_more2/maptask/train.jsonl:69.3,/home/guest_wenda/duplex_asr_more2/seamless/train.jsonl:99.3,/home/guest_wenda/duplex_asr_more3/apptek/train.jsonl:220.0,/home/guest_wenda/duplex_asr_more3/seamless/train.jsonl:200.7"
+  eval_data: '/home/guest_wenda/duplex_asr_staged/everyday/eval.jsonl'
+  user_asr_only_prefixes: '/home/guest_wenda/duplex_asr_staged/pods/,/home/guest_wenda/duplex_asr_more/,/home/guest_wenda/duplex_asr_more2/,/home/guest_wenda/duplex_asr_more3/'
+  shuffle: true
+
+moshi_paths:
+  hf_repo_id: "kyutai/moshiko-pytorch-bf16"
+
+full_finetuning: false
+lora:
+  enable: true
+  rank: 128
+  scaling: 2.
+  ft_embed: false
+
+user_asr:
+  enable: true
+  mode: "second_stream"
+  delay_sec: 0.5
+  speaker_label: "SPEAKER_USER"
+  loss_weight: 1.0
+  padding_weight: 0.5
+  init_from_text_linear: true
+
+first_codebook_weight_multiplier: 100.
+text_padding_weight: .5
+
+duration_sec: 60
+batch_size: 16
+num_microbatches: 1
+max_steps: 2000
+gradient_checkpointing: true
+optim:
+  lr: 2e-6
+  head_lr: 2e-4
+  weight_decay: 0.1
+  pct_start: 0.05
+
+seed: 0
+log_freq: 1
+eval_freq: 100
+do_eval: true
+do_ckpt: true
+ckpt_freq: 250
+num_ckpt_keep: 12
+
+save_adapters: true
+
+run_dir: "/home/guest_wenda/runs/c_scaled"
+
+# AT DECODE TIME, on whatever checkpoint this produces:
+#   --pad-bias 0.5 --repeat-penalty 3 --repeat-window 1
+# and RE-SWEEP the bias on the new checkpoint before quoting a number. The bias calibrates
+# that model's silence prior; the optimum was 0.5 for the baseline and for padding_weight
+# 0.1, but at or beyond 1.0 for the A-distilled model, so it does move with the objective.
+#
+# THE ONE THING THAT WILL MISLEAD YOU: `user_asr_eval_loss` is nearly blind to transcription
+# quality. The target row is ~89% padding, so cross-entropy is dominated by frames whose
+# correct answer is "stay quiet". Measured on the small corpus, agreement rose 0.8162 ->
+# 0.8371 over steps 300-600 while the loss moved 0.2266 -> 0.2170. Anyone who watches the
+# loss for convergence will stop far too early. Decode instead: it is ~2.5 min per 59-file
+# split with the batched harness.

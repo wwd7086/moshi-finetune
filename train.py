@@ -209,7 +209,20 @@ def _train(args: TrainArgs, exit_stack: ExitStack):
     interleaved_tokenizer = InterleavedTokenizer(
         mimi, interleaver, duration_sec=args.duration_sec,
         user_interleaver=user_interleaver,
+        user_row_dir=args.user_asr.row_dir if args.user_asr.enable else None,
+        user_row_delay_frames=int(round(args.user_asr.delay_sec * mimi.frame_rate)),
+        user_asr_only_prefixes=tuple(
+            p for p in args.data.user_asr_only_prefixes.split(",") if p),
     )
+    if args.data.user_asr_only_prefixes:
+        main_logger_info(
+            f"user-ASR-only sources (their audio and text reach the model as input but do "
+            f"NOT train Moshi's own rows): {args.data.user_asr_only_prefixes}")
+    if args.user_asr.enable and args.user_asr.row_dir:
+        main_logger_info(
+            f"user text row read from precomputed teacher rows in "
+            f"{args.user_asr.row_dir} (the `Interleaver` over Whisper alignments is "
+            f"bypassed for the user side; Moshi's own text row is unaffected)")
 
     # 5. Load data loaders
     data_loader = build_data_loader(
@@ -345,6 +358,13 @@ def _train(args: TrainArgs, exit_stack: ExitStack):
             # holds the un-muxed targets) and the model is teacher-forced on it.
             output = model(codes=codes, condition_tensors=condition_tensors,
                            **second_stream_kwargs(args, batch))
+            if batch.moshi_loss is not None and not bool(batch.moshi_loss.all()):
+                # Items from a corpus with no assistant on the main channel: keep them out
+                # of Moshi's own text and audio losses. The user-ASR loss below is
+                # untouched, which is the whole point of including them.
+                keep = batch.moshi_loss.to(output.text_mask.device)[:, None, None]
+                output.text_mask = output.text_mask & keep
+                output.mask = output.mask & keep
             text_loss = compute_loss_with_mask(
                 output.text_logits,
                 codes[:, : model.audio_offset],

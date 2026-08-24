@@ -1,0 +1,60 @@
+# Approach C, iteration: `user_asr.padding_weight` 0.5 -> 0.1. ONE variable.
+#
+#   torchrun --nproc-per-node 1 -m train example/c_pw01.yaml
+#
+# Everything else is byte-identical to `moshi_7B_user_asr_second_stream.yaml` so the
+# comparison is a comparison of the silence prior in the objective and nothing else.
+# C inherited 0.5 from approach B, where it was never tuned for a stream that can remember
+# what it already emitted. B's ablation at 0.1 lifted word-frame recall 0.52 -> 0.685 and
+# cut padding-answers 33% -> 8%, but over-emitted 2.1x because it had no feedback. C has
+# exactly the mechanism B lacked.
+
+data:
+  train_data: '/home/guest_wenda/duplex_asr_staged/everyday/train.jsonl'
+  eval_data: '/home/guest_wenda/duplex_asr_staged/everyday/eval.jsonl'
+  shuffle: true
+
+moshi_paths:
+  hf_repo_id: "kyutai/moshiko-pytorch-bf16"
+
+full_finetuning: false
+lora:
+  enable: true
+  rank: 128
+  scaling: 2.
+  ft_embed: false
+
+user_asr:
+  enable: true
+  mode: "second_stream"
+  delay_sec: 0.5
+  speaker_label: "SPEAKER_USER"
+  loss_weight: 1.0
+  padding_weight: 0.1     # <- the only substantive difference
+  init_from_text_linear: true
+
+first_codebook_weight_multiplier: 100.
+text_padding_weight: .5
+
+duration_sec: 60
+batch_size: 16
+num_microbatches: 1
+max_steps: 600
+gradient_checkpointing: true
+optim:
+  lr: 2e-6
+  head_lr: 2e-4
+  weight_decay: 0.1
+  pct_start: 0.05
+
+seed: 0
+log_freq: 1
+eval_freq: 50
+do_eval: true
+do_ckpt: true
+ckpt_freq: 100
+num_ckpt_keep: 4
+
+save_adapters: true
+
+run_dir: "/home/guest_wenda/runs/c_pw01"

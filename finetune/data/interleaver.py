@@ -22,6 +22,11 @@ class Sample:
     # training target only, it is never concatenated into `codes` and therefore never
     # reaches the model as an input.
     user_text: torch.Tensor | None = None
+    # False when this item must not train Moshi's own text and audio rows -- a corpus whose
+    # main channel is another human rather than an assistant. It still reaches the model as
+    # input; only the loss is masked. Kept LAST so that every existing positional
+    # construction of `Sample` keeps meaning exactly what it meant.
+    moshi_loss: bool = True
 
 
 @dataclass
@@ -29,6 +34,7 @@ class Batch:
     codes: torch.Tensor
     condition_attributes: list[ConditionAttributes] | None = None
     user_text: torch.Tensor | None = None
+    moshi_loss: torch.Tensor | None = None   # [B] bool
 
     @classmethod
     def collate(cls, batch: list[Sample]) -> "Batch":
@@ -36,9 +42,11 @@ class Batch:
         user_text = None
         if batch[0].user_text is not None:
             user_text = torch.cat([b.user_text for b in batch])
+        moshi_loss = torch.tensor([b.moshi_loss for b in batch], dtype=torch.bool,
+                                  device=codes.device)
         if batch[0].condition_attributes is None:
-            return Batch(codes, None, user_text)
-        return Batch(codes, [b.condition_attributes for b in batch], user_text)
+            return Batch(codes, None, user_text, moshi_loss)
+        return Batch(codes, [b.condition_attributes for b in batch], user_text, moshi_loss)
 
 
 def tokenize(
@@ -253,7 +261,9 @@ def dicho(alignment, val, i=0, j=None):
 
 
 class InterleavedTokenizer:
-    def __init__(self, mimi, interleaver, duration_sec: float, user_interleaver=None):
+    def __init__(self, mimi, interleaver, duration_sec: float, user_interleaver=None,
+                 user_row_dir: str | None = None, user_row_delay_frames: int = 0,
+                 user_asr_only_prefixes: tuple[str, ...] = ()):
         self.mimi = mimi
         self.interleaver = interleaver
         # Approach B: a second Interleaver over the identical window and the identical
@@ -261,8 +271,35 @@ class InterleavedTokenizer:
         # pass, one mimi.encode, two text rows -- so the two rows describe the same window
         # by construction rather than by a re-derived window boundary.
         self.user_interleaver = user_interleaver
+        # Distillation: a directory of `<stem>.arow.npy`, one token per Mimi frame for the
+        # whole file, replacing the `Interleaver`-built user row.
+        self.user_row_dir = user_row_dir
+        self.user_row_delay_frames = user_row_delay_frames
+        self.user_asr_only_prefixes = tuple(user_asr_only_prefixes)
         self.duration_sec = duration_sec
         self.num_audio_frames = math.ceil(duration_sec * mimi.frame_rate)
+
+    def _user_row_from_file(self, path: str, start_sec: float, n_valid: int
+                            ) -> torch.Tensor:
+        """The teacher's row for this window, on the model's frame grid.
+
+        The stored row is the teacher's output for the whole file, so slicing it is exact:
+        frame `k` of the window is frame `round(start_sec * frame_rate) + k` of the file.
+        The first `user_row_delay_frames` frames of a window are zeroed for the same reason
+        `Interleaver` zeroes them -- the token there describes audio from before the window
+        began, which the model cannot have heard -- and everything past the end of the file
+        is zeroed so the loss ignores it.
+        """
+        stem = os.path.splitext(os.path.basename(path))[0]
+        row = np.load(os.path.join(self.user_row_dir, stem + ".arow.npy"))
+        start = int(round(start_sec * self.mimi.frame_rate))
+        window = row[start:start + self.num_audio_frames].astype(np.int64)
+        out = np.full(self.num_audio_frames, self.interleaver.zero_padding, np.int64)
+        keep = min(len(window), n_valid)
+        out[:keep] = window[:keep]
+        d = min(self.user_row_delay_frames, self.num_audio_frames)
+        out[:d] = self.interleaver.zero_padding
+        return torch.tensor(out, device=self.interleaver.device).view(1, 1, -1)
 
     def _text_row(self, interleaver, alignments, real_duration_sec: float) -> torch.Tensor:
         """One text row for the window, padded out to `num_audio_frames` with zero_padding.
@@ -309,10 +346,15 @@ class InterleavedTokenizer:
             text_tokens = self._text_row(self.interleaver, alignments, real_duration_sec)
 
             user_text = None
-            if self.user_interleaver is not None:
+            if self.user_row_dir is not None:
+                user_text = self._user_row_from_file(
+                    path, start_sec, this_num_audio_frames)
+            elif self.user_interleaver is not None:
                 user_text = self._text_row(
                     self.user_interleaver, alignments, real_duration_sec
                 )
 
             codes = torch.cat([text_tokens, audio_tokens], dim=1)
-            return Sample(codes, data.get("text_conditions", None), user_text)
+            moshi_loss = not any(path.startswith(pref)
+                                 for pref in self.user_asr_only_prefixes)
+            return Sample(codes, data.get("text_conditions", None), user_text, moshi_loss)
